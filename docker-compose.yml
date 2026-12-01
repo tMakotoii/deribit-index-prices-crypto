@@ -1,0 +1,73 @@
+x-python: &python
+  build: .
+  image: deribit-prices:local
+  restart: unless-stopped
+  environment:
+    POSTGRES_USER: ${POSTGRES_USER:-prices}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-prices}
+    POSTGRES_DB: ${POSTGRES_DB:-prices}
+    POSTGRES_HOST: ${POSTGRES_HOST:-db}
+    POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+    REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    DERIBIT_BASE_URL: ${DERIBIT_BASE_URL:-https://www.deribit.com/api/v2}
+    HTTP_TIMEOUT: ${HTTP_TIMEOUT:-8}
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-prices}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-prices}
+      POSTGRES_DB: ${POSTGRES_DB:-prices}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  app:
+    <<: *python
+    depends_on:
+      db: {condition: service_healthy}
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+    command: ["sh", "-ec", "alembic upgrade head && exec uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+  celery_worker:
+    <<: *python
+    depends_on:
+      app: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    command: ["python", "-m", "celery_app", "worker", "-l", "INFO", "--concurrency=2"]
+    healthcheck:
+      test: ["CMD-SHELL", "python -m celery_app inspect ping -d celery@$$HOSTNAME --timeout=5"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+  celery_beat:
+    <<: *python
+    depends_on:
+      celery_worker: {condition: service_healthy}
+    command: ["python", "-m", "celery_app", "beat", "-l", "INFO", "--schedule=/home/prices/celerybeat-schedule", "--pidfile=/tmp/beat.pid"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /tmp/beat.pid && kill -0 $$(cat /tmp/beat.pid)"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+volumes:
+  pgdata:
+  redisdata:
